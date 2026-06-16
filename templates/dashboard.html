@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VESTIGE — Cloud Identity Behavioral Monitor</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="shell-glow"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">V</span>
+      <div>
+        <span class="eyebrow">Cloud UEBA</span>
+        <span class="title">VESTIGE</span>
+      </div>
+    </div>
+    <nav>
+      <button data-tab="overview" class="active">overview</button>
+      <button data-tab="principals">principals</button>
+      <button data-tab="alerts">alerts</button>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <p class="kicker">Identity behavior monitor</p>
+        <h1>Detect credential drift before it becomes compromise.</h1>
+        <p class="hero-copy">
+          Baseline IAM activity patterns, score anomalous sessions, and surface
+          suspicious identity behavior from CloudTrail.
+        </p>
+      </div>
+      <div class="hero-status">
+        <span class="pulse"></span>
+        <div>
+          <span class="status-label">dashboard status</span>
+          <strong>Local analysis mode</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- overview tab -->
+    <section id="tab-overview" class="tab active">
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-icon">ID</div>
+          <div class="stat-label">monitored principals</div>
+          <div class="stat-value" id="stat-principals">—</div>
+          <div class="stat-foot">baselined IAM identities</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon">AL</div>
+          <div class="stat-label">total alerts</div>
+          <div class="stat-value" id="stat-alerts">—</div>
+          <div class="stat-foot">sessions above drift threshold</div>
+        </div>
+        <div class="stat-card alert">
+          <div class="stat-icon danger">HI</div>
+          <div class="stat-label">high severity (z &gt; 5)</div>
+          <div class="stat-value" id="stat-high">—</div>
+          <div class="stat-foot">requires immediate review</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <p class="section-kicker">Recent activity</p>
+            <h2>Latest anomalous sessions</h2>
+          </div>
+          <span class="chip">newest first</span>
+        </div>
+        <div id="recent-alerts" class="alert-list">loading…</div>
+      </div>
+    </section>
+
+    <!-- principals tab -->
+    <section id="tab-principals" class="tab">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <p class="section-kicker">Baselines</p>
+            <h2>Monitored identities</h2>
+          </div>
+          <span class="chip">behavioral fingerprints</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>principal</th>
+                <th>training events</th>
+                <th>known ips</th>
+                <th>known regions</th>
+                <th>services touched</th>
+              </tr>
+            </thead>
+            <tbody id="principals-table"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- alerts tab -->
+    <section id="tab-alerts" class="tab">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <p class="section-kicker">Signal queue</p>
+            <h2>All alerts</h2>
+          </div>
+          <span class="chip">z-score ranked</span>
+        </div>
+        <div id="all-alerts" class="alert-list">loading…</div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // tab switching
+    document.querySelectorAll('nav button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+      });
+    });
+
+    // load summary stats
+    fetch('/api/summary').then(r => r.json()).then(d => {
+      document.getElementById('stat-principals').textContent = d.baseline_summary.principal_count;
+      document.getElementById('stat-alerts').textContent = d.alert_count;
+      document.getElementById('stat-high').textContent = d.high_severity_count;
+    });
+
+    // helper to format alert cards
+    function renderAlert(a) {
+      const zclass = a.z_score > 5 ? 'critical' : a.z_score > 3 ? 'high' : 'medium';
+      const severity = a.z_score > 5 ? 'critical' : a.z_score > 3 ? 'high' : 'medium';
+      const factors = (a.triggering_factors || []).map(f => `<li>${f}</li>`).join('');
+      return `
+        <div class="alert-card ${zclass}">
+          <div class="alert-head">
+            <div>
+              <span class="severity ${severity}">${severity}</span>
+              <span class="alert-principal">${a.principal}</span>
+            </div>
+            <span class="alert-z">z ${(a.z_score || 0).toFixed(2)}</span>
+          </div>
+          <div class="alert-meta">
+            <span>${a.session_start || '?'}</span>
+            <span>${a.session_end || '?'}</span>
+            <span>${a.event_count || 0} events</span>
+          </div>
+          <ul class="alert-factors">${factors || '<li>(no specific factors)</li>'}</ul>
+        </div>
+      `;
+    }
+
+    // load alerts
+    fetch('/api/alerts').then(r => r.json()).then(alerts => {
+      const recent = alerts.slice(0, 5);
+      const recentEl = document.getElementById('recent-alerts');
+      const allEl = document.getElementById('all-alerts');
+
+      if (alerts.length === 0) {
+        recentEl.innerHTML = '<div class="empty"><strong>No alerts yet</strong><span>Run detection to populate this feed.</span></div>';
+        allEl.innerHTML = '<div class="empty"><strong>No alerts yet</strong><span>Anomalous sessions will appear here.</span></div>';
+      } else {
+        recentEl.innerHTML = recent.map(renderAlert).join('');
+        allEl.innerHTML = alerts.map(renderAlert).join('');
+      }
+    });
+
+    // load principals table
+    fetch('/api/principals').then(r => r.json()).then(principals => {
+      const tbody = document.getElementById('principals-table');
+      if (principals.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5"><div class="empty"><strong>No baselines yet</strong><span>Run training first to build identity fingerprints.</span></div></td></tr>';
+      } else {
+        tbody.innerHTML = principals.map(p => `
+          <tr>
+            <td><code>${p.name}</code></td>
+            <td>${p.training_events}</td>
+            <td>${p.ip_count}</td>
+            <td>${p.region_count}</td>
+            <td>${p.service_count}</td>
+          </tr>
+        `).join('');
+      }
+    });
+  </script>
+</body>
+</html>
