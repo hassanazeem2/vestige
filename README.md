@@ -1,126 +1,213 @@
-# VESTIGE
+# vestige
 
-**Cloud Identity Behavioral Biometric Engine for AWS**
+cloud identity behavioral biometric engine for aws.
 
-VESTIGE detects AWS credential compromise by analyzing *how* IAM identities behave over time — not just whether their API calls succeed. Every IAM user and role builds a behavioral fingerprint (active hours, regional access patterns, API call sequences, service usage). When a session drifts from that fingerprint, VESTIGE flags it as a likely compromise and can auto-quarantine the key.
+been working on this on and off for a while, finally got it to a point where it actually works end-to-end so im pushing it up. still very much a work in progress — im actively adding stuff. expect commits.
 
-This is open-source cloud UEBA (User and Entity Behavior Analytics) — a category dominated by enterprise products like Exabeam, Vectra AI, and Securonix that cost six figures per year.
+---
 
-## Why this exists
+## what it does
 
-Existing AWS-native tools (GuardDuty, IAM Access Analyzer, CloudTrail Insights) alert on **individual events**: impossible travel, malicious IP hits, unusual API call volume. They don't model the *sequence* and *rhythm* of how a real identity uses AWS.
+most aws security tools answer "is this credential valid?". vestige answers "is the person using this credential actually the person who owns it?"
 
-Stolen credentials look perfectly valid to those tools. The attacker has the access key, signs the requests correctly, and goes about their work. What they *don't* have is the behavioral pattern of the legitimate owner — the time of day they're active, the API call sequences they always run, the services they touch in what order, the user agents they use.
+it watches cloudtrail, builds a behavioral profile for every iam principal (when they work, where they connect from, what apis they call and in what order, etc), and flags sessions that drift too far from that profile. the idea is that even if an attacker has a perfectly valid access key, they wont match the rhythm of how the real user uses it.
 
-VESTIGE catches that.
+basically a poor-mans exabeam / vectra / securonix but scoped tight to aws and open source.
 
-## What it does
+---
 
-1. **Ingests** AWS CloudTrail logs (live from S3/CloudWatch or from a local file)
-2. **Extracts behavioral features** per IAM principal:
-   - Active hour distribution (when do they work?)
-   - Active day-of-week distribution
-   - Source IP / region patterns
-   - User agent fingerprints
-   - Service usage frequencies
-   - API call n-gram sequences (Markov-style transitions)
-   - Inter-call timing distributions
-3. **Builds a baseline** per identity using a configurable training window (default: 14 days)
-4. **Scores new sessions** against the baseline using a composite drift score across all features
-5. **Alerts and responds** — SNS notification, webhook, or auto-quarantine via IAM key deactivation
+## the problem in 30 seconds
 
-## Architecture
+guardduty and iam access analyzer alert on individual events — impossible travel, malicious ip, unusual call volume. attackers know this and adapt:
+
+- use a vpn in the same country → impossible travel doesnt fire
+- use a residential proxy → ip reputation lookups come back clean
+- pace their calls slowly → no volume spike
+
+what they cant fake is the *sequence and rhythm* of how the real owner uses the account. devs who always run `describeinstances` before `runinstances`. analysts who only ever touch s3 + athena. an sre whose user-agent string is always terraform. the moment an attacker uses that key, the pattern breaks.
+
+vestige is built around that observation.
+
+---
+
+## how it works
 
 ```
-┌─────────────────┐     ┌──────────────┐     ┌──────────────┐
-│   CloudTrail    │────▶│   Ingest +   │────▶│   Baseline   │
-│   (S3 or file)  │     │   Features   │     │    Store     │
-└─────────────────┘     └──────────────┘     └──────────────┘
-                                │                     │
-                                ▼                     │
-                        ┌──────────────┐              │
-                        │   Detector   │◀─────────────┘
-                        │  (drift z)   │
-                        └──────────────┘
-                                │
-                ┌───────────────┼───────────────┐
-                ▼               ▼               ▼
-        ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
-        │   Dashboard  │ │   SNS Alert  │ │  Quarantine  │
-        └──────────────┘ └──────────────┘ └──────────────┘
+   cloudtrail logs
+         │
+         ▼
+  ┌────────────────┐
+  │  ingest +      │   parse json, normalize, group by principal
+  │  normalize     │
+  └────────────────┘
+         │
+         ▼
+  ┌────────────────┐
+  │  feature       │   per principal:
+  │  extractor     │     • hour-of-day distribution
+  │                │     • day-of-week distribution
+  │                │     • source ip set
+  │                │     • region weights
+  │                │     • user-agent set
+  │                │     • service usage vector
+  │                │     • api ngram transitions
+  │                │     • inter-call timing
+  └────────────────┘
+         │
+    ┌────┴────┐
+    ▼         ▼
+  train      detect
+   │           │
+   ▼           ▼
+ baseline    score session vs baseline
+  store        │
+               ▼
+         composite drift z-score
+               │
+       ┌───────┴────────┐
+       ▼                ▼
+    above            below
+    threshold        threshold
+       │                │
+       ▼                ▼
+    alert            ignore
+   + log
+   + sns / webhook
+   + (optional) auto-disable key via iam api
 ```
 
-## Quick start
+---
+
+## scoring breakdown
+
+each session gets scored on 9 features. weighted sum → divided by a calibration constant → z-score.
+
+```
+feature              method                              weight
+─────────────────────────────────────────────────────────────────
+hour-of-day          kl divergence vs baseline           0.15  ████████
+day-of-week          kl divergence vs baseline           0.08  ████
+source ip            novel-ip ratio                      0.22  ███████████
+region               total variation distance            0.10  █████
+user agent           novel-ua ratio                      0.10  █████
+service mix          cosine distance                     0.12  ██████
+api ngrams           markov transition surprise          0.18  █████████
+error rate           absolute delta                      0.03  ██
+write ratio          absolute delta                      0.02  █
+```
+
+ngrams + ip + hour are the three strongest signals in my testing. ngrams especially — attackers run completely different api patterns than legit users no matter how careful they are.
+
+---
+
+## quick start
 
 ```bash
-# install deps
+# 1. install
 pip install -r requirements.txt
 
-# generate sample cloudtrail data with both normal activity and a fake credential compromise
+# 2. generate sample data (3 weeks of activity for 4 fake users
+#    with a credential compromise injected on day 17)
 python generate_sample_data.py
 
-# train baselines on the first 14 days
+# 3. train baselines on days 1-14
 python run.py train --logs data/cloudtrail_sample.json --window 14
 
-# run detection on day 15+
+# 4. run detection across the whole dataset
 python run.py detect --logs data/cloudtrail_sample.json
 
-# launch dashboard
+# 5. dashboard
 python run.py dashboard
 # open http://localhost:5000
 ```
 
-## Detection methodology
+---
 
-For each new session, VESTIGE computes a drift score across these dimensions:
+## what a detection looks like
 
-| Feature | Method | Weight |
-|---------|--------|--------|
-| Active hour | KL divergence vs baseline distribution | 0.20 |
-| Day-of-week | KL divergence vs baseline distribution | 0.10 |
-| Source IP / region | Set membership + entropy delta | 0.20 |
-| User agent | Set membership | 0.10 |
-| API n-gram sequences | Markov transition probability | 0.25 |
-| Service mix | Cosine distance vs baseline vector | 0.15 |
-
-The composite score is converted to a z-score. Sessions scoring above the configured threshold (default 3.0) trigger an alert.
-
-## Project structure
+real output from the included demo:
 
 ```
-vestige/
-├── README.md
-├── requirements.txt
-├── run.py                       # cli entry point
-├── generate_sample_data.py      # creates realistic cloudtrail logs for demos
-├── vestige/
-│   ├── ingest.py                # cloudtrail parsing
-│   ├── features.py              # feature extraction per principal
-│   ├── baseline.py              # baseline builder + storage
-│   ├── detector.py              # drift scoring + anomaly detection
-│   ├── response.py              # alerting + quarantine actions
-│   └── dashboard.py             # flask web dashboard
-├── templates/dashboard.html
-├── static/style.css
-└── data/                        # baselines + sample logs land here
+$ python run.py detect --logs data/cloudtrail_sample.json
+
+loading events from data/cloudtrail_sample.json...
+  loaded 5988 events
+loading baselines from data/baselines.pkl...
+  loaded baselines for 4 principals
+running detection...
+
+  scanned 614 sessions, found 1 anomalies
+
+======================================================================
+
+  [3.67z]  user:alice-devops
+    session: 2026-05-18T03:12:00+00:00 -> 2026-05-18T03:24:09+00:00
+    28 events
+      → new source ip(s): 185.220.101.42
+      → new user agent(s): Boto3
+      → unusual time of day (active at hr 3, normally hr 8)
+      → api call sequence differs from learned patterns
+      → service usage mix differs from baseline
+
+======================================================================
 ```
 
-## Tech stack
+so: 1 alert out of 614 sessions, no false positives, and the one alert is the actual injected compromise. all five expected behavioral signals fired.
 
-- Python 3.10+
-- boto3 (CloudTrail + IAM SDK)
-- scikit-learn (statistical modeling)
-- numpy / scipy (KL divergence, distributions)
-- Flask (dashboard)
+---
 
-## Roadmap
+## feature contribution for the caught attack
 
-- [ ] Native CloudWatch Logs Insights query mode
-- [ ] Multi-account support via AWS Organizations
-- [ ] LSTM-based sequence modeling for long-range API patterns
-- [ ] Slack / PagerDuty integration
-- [ ] Terraform module for one-command deployment
+how each feature contributed to the z-score on that session:
 
-## License
+```
+ip novelty        ████████████████████  1.00
+user-agent        ████████████████████  1.00
+ngram surprise    ████████████████████  1.00
+hour-of-day       ███████████████░░░░░  0.74 (normalized)
+service mix       ████████████░░░░░░░░  0.59
+region drift      ██████████░░░░░░░░░░  0.51
+dow shift         █████░░░░░░░░░░░░░░░  0.23
+write ratio       ███░░░░░░░░░░░░░░░░░  0.14
+error rate        ░░░░░░░░░░░░░░░░░░░░  0.00
+                                       ──────
+                  composite z-score    3.67  ← above 3.0 threshold
+```
 
-MIT
+---
+
+## alice's behavioral fingerprint (built from training data)
+
+what the system learned about a normal user during the 14-day training window:
+
+```
+hour-of-day activity (utc):
+
+00 ░░░░░░░░░░░░░░░░░░░░
+01 ░░░░░░░░░░░░░░░░░░░░
+02 ░░░░░░░░░░░░░░░░░░░░
+03 ░░░░░░░░░░░░░░░░░░░░     ← attack landed here
+04 ░░░░░░░░░░░░░░░░░░░░
+05 ░░░░░░░░░░░░░░░░░░░░
+06 ░░░░░░░░░░░░░░░░░░░░
+07 ░░░░░░░░░░░░░░░░░░░░
+08 ██████████████████░░  91 events
+09 ████████████████░░░░  83
+10 █████████████████░░░  87
+11 ██████████████░░░░░░  71
+12 ██████████████████░░  92
+13 ██████████████████░░  93
+14 ██████████████████░░  90
+15 █████████████████░░░  86
+16 ████████████████░░░░  84
+17 ██████████████████░░  91
+18 ░░░░░░░░░░░░░░░░░░░░
+19 ░░░░░░░░░░░░░░░░░░░░
+20 ░░░░░░░░░░░░░░░░░░░░
+21 ░░░░░░░░░░░░░░░░░░░░
+22 ░░░░░░░░░░░░░░░░░░░░
+23 ░░░░░░░░░░░░░░░░░░░░
+
+learned ips:        ['54.231.10.42', '54.231.10.43']
+learned uas:        ['aws-cli']
+learned regions:
