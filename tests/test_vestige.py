@@ -14,6 +14,7 @@ from vestige.ingest import load_cloudtrail, group_by_principal
 from vestige.features import FeatureExtractor, session_window
 from vestige.baseline import BaselineStore
 from vestige.detector import Detector
+from vestige.dashboard import create_app
 
 
 # helper to make a quick fake event
@@ -112,3 +113,34 @@ def test_baseline_and_detect():
 
     assert result["z_score"] > 2.0, f"expected anomaly but got z={result['z_score']}"
     assert len(result["triggering_factors"]) > 0
+
+
+def test_dashboard_visualization_data_and_markup(tmp_path):
+    events = [_event("alice", "DescribeInstances", hour=hour) for hour in range(9, 19)]
+    cloudtrail_path = tmp_path / "events.json"
+    cloudtrail_path.write_text(json.dumps({"Records": events}))
+
+    store_path = tmp_path / "baselines.pkl"
+    store = BaselineStore(store_path)
+    store.build(load_cloudtrail(cloudtrail_path), window_days=14)
+    store.save()
+
+    alerts_path = tmp_path / "alerts.jsonl"
+    alerts_path.write_text(json.dumps({
+        "principal": "user:alice",
+        "z_score": 3.5,
+        "session_start": "2026-05-12T03:00:00+00:00",
+        "scores": {"hour": 1.0, "ip": 0.5},
+    }) + "\n")
+
+    client = create_app(store_path, alerts_path).test_client()
+    page = client.get("/")
+    detail = client.get("/api/principal/user:alice")
+    alerts = client.get("/api/alerts")
+
+    assert page.status_code == 200
+    assert b'id="fingerprint-chart"' in page.data
+    assert b'class="contribution-chart"' in page.data
+    assert detail.status_code == 200
+    assert len(detail.get_json()["hour_dist"]) == 24
+    assert alerts.get_json()[0]["scores"]["hour"] == 1.0
