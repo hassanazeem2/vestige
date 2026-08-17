@@ -80,6 +80,27 @@
 
     <!-- principals tab -->
     <section id="tab-principals" class="tab">
+      <div class="panel fingerprint-panel">
+        <div class="panel-head fingerprint-head">
+          <div>
+            <p class="section-kicker">Temporal fingerprint</p>
+            <h2>Hour-of-day activity</h2>
+            <p class="panel-copy">Learned baseline activity by UTC hour. Alert markers show when anomalous sessions began.</p>
+          </div>
+          <label class="principal-picker">
+            <span>principal</span>
+            <select id="principal-select" aria-label="Choose principal"></select>
+          </label>
+        </div>
+        <div id="fingerprint-chart" class="fingerprint-chart" aria-live="polite">
+          <div class="chart-loading">loading fingerprint…</div>
+        </div>
+        <div class="chart-legend" aria-hidden="true">
+          <span><i class="legend-swatch baseline"></i>baseline activity</span>
+          <span><i class="legend-swatch anomaly"></i>alert session</span>
+        </div>
+      </div>
+
       <div class="panel">
         <div class="panel-head">
           <div>
@@ -121,6 +142,37 @@
   </main>
 
   <script>
+    const FEATURE_WEIGHTS = {
+      hour: 0.15,
+      dow: 0.08,
+      ip: 0.22,
+      region: 0.10,
+      user_agent: 0.10,
+      service: 0.12,
+      ngram: 0.18,
+      error_rate: 0.03,
+      write_ratio: 0.02
+    };
+    const FEATURE_LABELS = {
+      hour: 'Hour of day',
+      dow: 'Day of week',
+      ip: 'Source IP',
+      region: 'Region',
+      user_agent: 'User agent',
+      service: 'Service mix',
+      ngram: 'API sequence',
+      error_rate: 'Error rate',
+      write_ratio: 'Write ratio'
+    };
+    let dashboardAlerts = [];
+    let selectedPrincipalDetail = null;
+
+    function escapeHTML(value) {
+      return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+      })[char]);
+    }
+
     // tab switching
     document.querySelectorAll('nav button').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -142,28 +194,56 @@
     function renderAlert(a) {
       const zclass = a.z_score > 5 ? 'critical' : a.z_score > 3 ? 'high' : 'medium';
       const severity = a.z_score > 5 ? 'critical' : a.z_score > 3 ? 'high' : 'medium';
-      const factors = (a.triggering_factors || []).map(f => `<li>${f}</li>`).join('');
+      const factors = (a.triggering_factors || []).map(f => `<li>${escapeHTML(f)}</li>`).join('');
+      const contributions = Object.entries(a.scores || {})
+        .map(([feature, score]) => ({
+          feature,
+          value: (Number(score) || 0) * (FEATURE_WEIGHTS[feature] || 0) / 0.35
+        }))
+        .sort((left, right) => right.value - left.value);
+      const maxContribution = Math.max(...contributions.map(item => item.value), 0.01);
+      const contributionRows = contributions.map((item, index) => `
+        <div class="contribution-row">
+          <span class="contribution-label">${escapeHTML(FEATURE_LABELS[item.feature] || item.feature)}</span>
+          <span class="contribution-track">
+            <span class="contribution-fill${index < 3 ? ' top-signal' : ''}" style="width: ${(item.value / maxContribution * 100).toFixed(1)}%"></span>
+          </span>
+          <span class="contribution-value">+${item.value.toFixed(2)}z</span>
+        </div>
+      `).join('');
       return `
         <div class="alert-card ${zclass}">
           <div class="alert-head">
             <div>
               <span class="severity ${severity}">${severity}</span>
-              <span class="alert-principal">${a.principal}</span>
+              <span class="alert-principal">${escapeHTML(a.principal)}</span>
             </div>
             <span class="alert-z">z ${(a.z_score || 0).toFixed(2)}</span>
           </div>
           <div class="alert-meta">
-            <span>${a.session_start || '?'}</span>
-            <span>${a.session_end || '?'}</span>
-            <span>${a.event_count || 0} events</span>
+            <span>${escapeHTML(a.session_start || '?')}</span>
+            <span>${escapeHTML(a.session_end || '?')}</span>
+            <span>${Number(a.event_count) || 0} events</span>
           </div>
           <ul class="alert-factors">${factors || '<li>(no specific factors)</li>'}</ul>
+          ${contributions.length ? `
+            <details class="contribution-details">
+              <summary>
+                <span>Feature contribution</span>
+                <span class="contribution-total">${contributions.reduce((sum, item) => sum + item.value, 0).toFixed(2)}z modeled</span>
+              </summary>
+              <div class="contribution-chart" aria-label="Feature contributions to alert z-score">
+                ${contributionRows}
+              </div>
+            </details>
+          ` : ''}
         </div>
       `;
     }
 
     // load alerts
     fetch('/api/alerts').then(r => r.json()).then(alerts => {
+      dashboardAlerts = alerts;
       const recent = alerts.slice(0, 5);
       const recentEl = document.getElementById('recent-alerts');
       const allEl = document.getElementById('all-alerts');
@@ -175,23 +255,134 @@
         recentEl.innerHTML = recent.map(renderAlert).join('');
         allEl.innerHTML = alerts.map(renderAlert).join('');
       }
+      if (selectedPrincipalDetail) renderFingerprint(selectedPrincipalDetail);
     });
+
+    function renderFingerprint(principal) {
+      selectedPrincipalDetail = principal;
+      const host = document.getElementById('fingerprint-chart');
+      const values = (principal.hour_dist || []).map(Number);
+      if (values.length !== 24) {
+        host.innerHTML = '<div class="empty"><strong>Fingerprint unavailable</strong><span>No hourly distribution was returned.</span></div>';
+        return;
+      }
+
+      const width = 960;
+      const height = 278;
+      const margin = { top: 26, right: 18, bottom: 38, left: 42 };
+      const plotWidth = width - margin.left - margin.right;
+      const plotHeight = height - margin.top - margin.bottom;
+      const step = plotWidth / 24;
+      const barWidth = Math.max(step - 7, 4);
+      const maxValue = Math.max(...values, 0.01);
+      const alertsForPrincipal = dashboardAlerts.filter(a => a.principal === principal.name && a.session_start);
+      const alertHours = [...new Set(alertsForPrincipal.map(a => new Date(a.session_start).getUTCHours()).filter(Number.isFinite))];
+      const grid = [0, 0.5, 1].map(fraction => {
+        const y = margin.top + plotHeight * (1 - fraction);
+        return `<line x1="${margin.left}" y1="${y}" x2="${width - margin.right}" y2="${y}" class="chart-grid" />
+          <text x="${margin.left - 9}" y="${y + 4}" class="chart-y-label">${Math.round(maxValue * fraction * 100)}%</text>`;
+      }).join('');
+      const bars = values.map((value, hour) => {
+        const barHeight = Math.max(value / maxValue * plotHeight, value > 0 ? 2 : 0);
+        const x = margin.left + hour * step + (step - barWidth) / 2;
+        const y = margin.top + plotHeight - barHeight;
+        const estimatedEvents = Math.round(value * (principal.event_count || 0));
+        return `<g class="hour-bar" tabindex="0" role="img" aria-label="${String(hour).padStart(2, '0')}:00 UTC, ${(value * 100).toFixed(1)} percent, approximately ${estimatedEvents} events" data-hour="${hour}" data-value="${(value * 100).toFixed(1)}" data-events="${estimatedEvents}">
+          <rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${barHeight.toFixed(2)}" rx="4"></rect>
+          <text x="${(x + barWidth / 2).toFixed(2)}" y="${height - 15}" class="chart-x-label">${hour % 3 === 0 ? String(hour).padStart(2, '0') : ''}</text>
+        </g>`;
+      }).join('');
+      const markers = alertHours.map(hour => {
+        const x = margin.left + hour * step + step / 2;
+        return `<g class="alert-hour-marker" aria-label="Alert session at ${String(hour).padStart(2, '0')}:00 UTC">
+          <line x1="${x}" y1="${margin.top}" x2="${x}" y2="${margin.top + plotHeight}" />
+          <circle cx="${x}" cy="${margin.top + 7}" r="5" />
+        </g>`;
+      }).join('');
+
+      host.innerHTML = `
+        <div class="fingerprint-summary">
+          <span><strong>${Number(principal.event_count).toLocaleString()}</strong> training events</span>
+          <span><strong>${String(values.indexOf(maxValue)).padStart(2, '0')}:00</strong> peak UTC hour</span>
+          <span><strong>${alertHours.length}</strong> alert ${alertHours.length === 1 ? 'hour' : 'hours'}</span>
+        </div>
+        <div class="svg-wrap">
+          <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Hourly activity distribution for ${escapeHTML(principal.name)}">
+            ${grid}${bars}${markers}
+          </svg>
+          <div class="chart-tooltip" role="status"></div>
+        </div>
+      `;
+
+      const tooltip = host.querySelector('.chart-tooltip');
+      host.querySelectorAll('.hour-bar').forEach(bar => {
+        const showTooltip = () => {
+          const hour = String(bar.dataset.hour).padStart(2, '0');
+          tooltip.innerHTML = `<strong>${hour}:00 UTC</strong><span>${bar.dataset.value}% of activity · ~${bar.dataset.events} events</span>`;
+          tooltip.classList.add('visible');
+          const rect = bar.querySelector('rect').getBoundingClientRect();
+          const wrapRect = host.querySelector('.svg-wrap').getBoundingClientRect();
+          tooltip.style.left = `${rect.left - wrapRect.left + rect.width / 2}px`;
+          tooltip.style.top = `${rect.top - wrapRect.top}px`;
+        };
+        bar.addEventListener('mouseenter', showTooltip);
+        bar.addEventListener('focus', showTooltip);
+        bar.addEventListener('mouseleave', () => tooltip.classList.remove('visible'));
+        bar.addEventListener('blur', () => tooltip.classList.remove('visible'));
+      });
+    }
+
+    function loadPrincipalDetail(name) {
+      const chart = document.getElementById('fingerprint-chart');
+      chart.classList.add('is-loading');
+      fetch('/api/principal/' + encodeURIComponent(name))
+        .then(r => {
+          if (!r.ok) throw new Error('Unable to load fingerprint');
+          return r.json();
+        })
+        .then(renderFingerprint)
+        .catch(() => {
+          chart.innerHTML = '<div class="empty"><strong>Could not load fingerprint</strong><span>Check the dashboard API and try again.</span></div>';
+        })
+        .finally(() => chart.classList.remove('is-loading'));
+    }
 
     // load principals table
     fetch('/api/principals').then(r => r.json()).then(principals => {
       const tbody = document.getElementById('principals-table');
+      const select = document.getElementById('principal-select');
       if (principals.length === 0) {
         tbody.innerHTML = '<tr><td colspan="5"><div class="empty"><strong>No baselines yet</strong><span>Run training first to build identity fingerprints.</span></div></td></tr>';
+        select.innerHTML = '<option>No principals</option>';
+        select.disabled = true;
+        document.getElementById('fingerprint-chart').innerHTML = '<div class="empty"><strong>No fingerprint yet</strong><span>Run training first to build hourly baselines.</span></div>';
       } else {
+        select.innerHTML = principals.map(p => `<option value="${escapeHTML(p.name)}">${escapeHTML(p.name)}</option>`).join('');
         tbody.innerHTML = principals.map(p => `
-          <tr>
-            <td><code>${p.name}</code></td>
+          <tr data-principal="${escapeHTML(p.name)}" tabindex="0">
+            <td><code>${escapeHTML(p.name)}</code></td>
             <td>${p.training_events}</td>
             <td>${p.ip_count}</td>
             <td>${p.region_count}</td>
             <td>${p.service_count}</td>
           </tr>
         `).join('');
+        loadPrincipalDetail(principals[0].name);
+        select.addEventListener('change', () => loadPrincipalDetail(select.value));
+        tbody.querySelectorAll('tr[data-principal]').forEach(row => {
+          const choosePrincipal = () => {
+            select.value = row.dataset.principal;
+            loadPrincipalDetail(row.dataset.principal);
+            document.querySelector('.fingerprint-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+          };
+          row.addEventListener('click', choosePrincipal);
+          row.addEventListener('keydown', event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              choosePrincipal();
+            }
+          });
+        });
       }
     });
   </script>
